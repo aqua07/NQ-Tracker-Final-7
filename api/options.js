@@ -112,6 +112,9 @@ export default async function handler(req, res) {
           open_interest: opt.open_interest ?? 0,
           day: { volume: opt.volume ?? 0 },
           implied_volatility: opt.greeks?.mid_iv ?? null,
+          smv_vol: opt.greeks?.smv_vol ?? null, // smoothed IV, used when mid_iv is missing/0
+          bid: opt.bid ?? null,   // live quotes so VannaClock can solve IV in real time
+          ask: opt.ask ?? null,   // (Tradier mid_iv only refreshes hourly)
         });
       }
     }
