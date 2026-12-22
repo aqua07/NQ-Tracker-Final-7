@@ -483,7 +483,7 @@ async function fetchData(){
     }else if(futuresPrice&&futuresPrice>0){
       S.nqSpot=futuresPrice;
       S.mult=futuresPrice/spot;
-    }
+    }else S.nqSpot=null; // no live futures quote: header shows spot × ratio, updated every refresh
     S.exps=data.expirations||[];
     const filtered=S.selExp==="all"?contracts:contracts.filter(c=>c.details?.expiration_date===S.selExp);
     const r=process(spot,filtered);
@@ -798,11 +798,12 @@ function render(){
       ${spot?`<div class="qqq">${S.ticker} $${spot.toFixed(2)}</div>`:""}
       <div class="nqp">${mkt.open?'<span class="live-dot"></span>':""}${isFutures?(nqSpot?nqSpot.toFixed(0):(spot?`~${nq(spot)}`:"—"))+" <span style='font-size:12px;color:#444;font-weight:400'>"+futLabel+"</span>":""}</div>
       ${isFutures?`<div style="font-size:9px;color:#333;margin-top:3px;display:flex;align-items:center;gap:6px;justify-content:flex-end;">
-        <span style="color:#2a2a2a">×${S.mult.toFixed(3)}</span>
-        <input type="number" step="0.01" value="${S.mult.toFixed(3)}"
-          style="width:62px;background:#0e0e14;border:1px solid #1a1a1a;color:#555;padding:2px 5px;font-size:9px;font-family:var(--mono);border-radius:2px;text-align:right;"
+<span style="color:#777">×${S.mult.toFixed(3)} · ${S.multSaved?"synced "+S.multSaved:"not synced"}</span>
+        <input type="number" step="any" placeholder="${futLabel.split("/").pop()} price"
+          style="width:84px;background:#0e0e14;border:1px solid #333;color:#bbb;padding:3px 5px;font-size:10px;font-family:var(--mono);border-radius:2px;text-align:right;"
+          onfocus="S.inputFocused=true" onblur="S.inputFocused=false"
           onchange="setMult(parseFloat(this.value))"
-          title="${S.ticker}→${futLabel} multiplier. Override if levels are off."/>
+          title="Type the current futures price (or a ratio) and press Enter. Saved for ${S.ticker}."/>
       </div>`:""}
       <div class="upd">${updated?"↻ "+updated.toLocaleTimeString():"—"}</div>
     </div>
@@ -979,7 +980,23 @@ async function fetchEOD(){
 function setExp(e){S.selExp=e;fetchData();}
 function setSort(greek,v){S.volSort[greek]=v;render();}
 function setAnim(key,val){S[key]=val;render();}
-function setMult(v){if(v&&v>0.1&&v<10000){S.mult=v;S.nqSpot=S.spot?S.spot*v:null;render();}}
+// Accepts either a ratio (100.94) or the current futures price (50095); a price is
+// turned into a ratio from the latest spot. Saved per ticker in this browser.
+function setMult(v){
+  S.inputFocused=false;
+  if(v>=300)v=S.spot?v/S.spot:0;
+  if(v>0.1&&v<300){
+    S.mult=v;S.nqSpot=null;
+    S.multSaved=new Date().toLocaleDateString("en-US",{month:"numeric",day:"numeric"});
+    try{localStorage.setItem("ratio_"+S.ticker,JSON.stringify({v,d:S.multSaved}));}catch(e){}
+  }
+  render();
+}
+function loadMult(sym){
+  S.mult=getLocalMeta(sym).multApprox;S.multSaved=null;
+  if(!getLocalMeta(sym).futuresLabel)return;
+  try{const r=JSON.parse(localStorage.getItem("ratio_"+sym));if(r&&r.v>0.1&&r.v<300){S.mult=r.v;S.multSaved=r.d;}}catch(e){}
+}
 function setTlChart(t){S.tlChartType=t;renderTimeline();}
 function setTlOffset(v){S.tlOffset=parseInt(v)||0;renderTimeline();}
 
@@ -1013,7 +1030,7 @@ function setTicker(sym){
   const meta=getLocalMeta(sym);
   S.futuresLabel=meta.futuresLabel;
   // Reset mult to ticker's approximate value so display isn't stale
-  S.mult=meta.multApprox;
+  loadMult(sym);
   S.nqSpot=null;
   // Reset strikes and timeline for new ticker
   S.strikes=[];S.flip=null;S.flipLocal=false;S.regime=null;
@@ -1204,6 +1221,7 @@ function timelineSectionHTML(){
   </div>`;
 }
 
+loadMult(S.ticker);
 fetchEOD();
 loadSession();
 fetchData();
