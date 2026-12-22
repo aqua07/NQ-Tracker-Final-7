@@ -269,6 +269,7 @@ const TICKER_META={
   QQQ:{futuresLabel:"NQ/MNQ",multApprox:40.5},
   SPY:{futuresLabel:"ES/MES",multApprox:10.0},
   IWM:{futuresLabel:"RTY/M2K",multApprox:10.0},
+  DIA:{futuresLabel:"YM/MYM",multApprox:100.97},
 };
 function getLocalMeta(sym){return TICKER_META[sym]||{futuresLabel:null,multApprox:1.0};}
 
@@ -278,7 +279,7 @@ const S={
   inputFocused:false,   // pause render while user is typing in ticker input
   atmHalfWidth:0.6,     // dynamic — recalculated from strike spacing after each fetch
   spot:null,nqSpot:null,mult:40.5,
-  strikes:[],flip:null,regime:null,
+  strikes:[],flip:null,flipLocal:false,regime:null,
   gexOI:0,gexVol:0,dexOI:0,dexVol:0,
   vannaOI:0,vannaVol:0,charmOI:0,charmVol:0,
   exps:[],selExp:"all",
@@ -323,15 +324,41 @@ function mktStatus(){
   return{open:true,msg:"RTH open"};
 }
 
+// ── Black-Scholes vanna / charm (same model + rates as the VannaClock indicator) ──
+const BS_R=0.04,BS_Q=0.006;
+// Years from now to 16:00 ET on the expiration date. 0 once expired; floored at 15 min
+// so 0DTE charm does not blow up in the last minutes.
+function yearsToExpiry(exp){
+  if(!exp)return 0;
+  const nowET=new Date(new Date().toLocaleString("en-US",{timeZone:"America/New_York"}));
+  const hrs=(new Date(exp+"T16:00:00")-nowET)/3600000;
+  return hrs<=0?0:Math.max(hrs,0.25)/8760;
+}
+// vanna = change in delta per +1.00 IV. charm = change in delta per year of time passing.
+function bsVannaCharm(S0,K,T,iv,isCall){
+  const sq=Math.sqrt(T);
+  const d1=(Math.log(S0/K)+(BS_R-BS_Q+iv*iv/2)*T)/(iv*sq),d2=d1-iv*sq;
+  const pdf=Math.exp(-d1*d1/2)/Math.sqrt(2*Math.PI),dq=Math.exp(-BS_Q*T);
+  const vanna=-dq*pdf*d2/iv;
+  const core=-dq*pdf*(2*(BS_R-BS_Q)*T-d2*iv*sq)/(2*T*iv*sq);
+  const Nd=x=>{ // normal CDF (Abramowitz-Stegun 26.2.17)
+    const t=1/(1+0.2316419*Math.abs(x));
+    const u=Math.exp(-x*x/2)/Math.sqrt(2*Math.PI)*t*(0.319381530+t*(-0.356563782+t*(1.781477937+t*(-1.821255978+t*1.330274429))));
+    return x>=0?1-u:u;
+  };
+  const charm=core+(isCall?BS_Q*dq*Nd(d1):-BS_Q*dq*Nd(-d1));
+  return{vanna,charm};
+}
+
 function process(spot,contracts){
+  const tCache={};
   const map={};
   for(const c of contracts){
     const strike=c.details?.strike_price;
     const type=c.details?.contract_type;
     const gamma=c.greeks?.gamma;
     const delta=c.greeks?.delta;
-    const vega=c.greeks?.vega;
-    const theta=c.greeks?.theta;
+    const iv=c.implied_volatility||c.smv_vol||0;
     const oi=c.open_interest||0;
     const vol=c.day?.volume||0;
     if(!strike||!type)continue;
@@ -356,17 +383,20 @@ function process(spot,contracts){
       if(type==="call"){map[strike].callDex+=d2;map[strike].callVDex+=dv;}
       else{map[strike].putDex+=d2;map[strike].putVDex+=dv;}
     }
-    // Vanna ≈ vega exposure scaled by OI (vol-driven delta flow)
-    if(vega&&oi){
-      const va=vega*oi*100,vav=vega*vol*100;
-      if(type==="call"){map[strike].callVanna+=va;map[strike].callVVanna+=vav;}
-      else{map[strike].putVanna-=va;map[strike].putVVanna-=vav;}
-    }
-    // Charm ≈ theta × delta × OI (time-decay directional pressure)
-    if(theta&&delta&&oi){
-      const ch=theta*delta*oi*100,chv=theta*delta*vol*100;
-      if(type==="call"){map[strike].callCharm+=ch;map[strike].callVCharm+=chv;}
-      else{map[strike].putCharm+=ch;map[strike].putVCharm+=chv;}
+    // True vanna / charm, signed like GEX (dealers long calls, short puts).
+    // Vanna: $ dealer delta gained per +1 IV point.  + → IV up = dealers SELL, IV down = BUY
+    // Charm: $ dealer delta gained per hour passing. + → dealers SELL, − → dealers BUY
+    if(iv>0.01&&iv<5&&(oi||vol)){
+      const exp=c.details?.expiration_date;
+      const T=tCache[exp]??(tCache[exp]=yearsToExpiry(exp));
+      if(T>0){
+        const isCall=type==="call",sd=isCall?1:-1;
+        const g=bsVannaCharm(spot,strike,T,iv,isCall);
+        const va=sd*g.vanna*0.01*100*spot,ch=sd*g.charm/8760*100*spot;
+        const m=map[strike];
+        if(isCall){m.callVanna+=va*oi;m.callVVanna+=va*vol;m.callCharm+=ch*oi;m.callVCharm+=ch*vol;}
+        else{m.putVanna+=va*oi;m.putVVanna+=va*vol;m.putCharm+=ch*oi;m.putVCharm+=ch*vol;}
+      }
     }
   }
 
@@ -394,6 +424,19 @@ function process(spot,contracts){
       if(i<ai&&Math.sign(cum)!==Math.sign(rows[ai].netGex)){flip=(rows[i].strike+rows[i+1].strike)/2;break;}
     }
   }
+  // Fallback: the running-total walk above finds nothing when one big strike (e.g. a
+  // put wall at ATM) swamps the total — typical on DIA/IWM, and it flickers as ATM moves.
+  // Then use the nearest strike boundary where PER-STRIKE net GEX changes sign.
+  let flipLocal=false;
+  if(!flip&&rows.length>1){
+    const gTot=rows.reduce((s,c)=>s+c.netGex,0);
+    const sg=Math.sign(rows[ai].netGex)||(gTot<0?-1:1);
+    let up=null,dn=null;
+    for(let i=ai+1;i<rows.length;i++){if(Math.sign(rows[i].netGex)===-sg){up=(rows[i-1].strike+rows[i].strike)/2;break;}}
+    for(let i=ai-1;i>=0;i--){if(Math.sign(rows[i].netGex)===-sg){dn=(rows[i+1].strike+rows[i].strike)/2;break;}}
+    const cand=[up,dn].filter(x=>x!=null);
+    if(cand.length){flip=cand.reduce((b,x)=>Math.abs(x-spot)<Math.abs(b-spot)?x:b);flipLocal=true;}
+  }
 
   const byCOI=[...rows].sort((a,b)=>b.callOI-a.callOI);
   const byPOI=[...rows].sort((a,b)=>b.putOI-a.putOI);
@@ -401,7 +444,7 @@ function process(spot,contracts){
   const byPVol=[...rows].sort((a,b)=>b.putVol-a.putVol);
 
   return{
-    rows,flip,
+    rows,flip,flipLocal,
     gexOI:rows.reduce((s,c)=>s+c.netGex,0),
     gexVol:rows.reduce((s,c)=>s+c.netVGex,0),
     dexOI:rows.reduce((s,c)=>s+c.netDex,0),
@@ -444,7 +487,7 @@ async function fetchData(){
     S.exps=data.expirations||[];
     const filtered=S.selExp==="all"?contracts:contracts.filter(c=>c.details?.expiration_date===S.selExp);
     const r=process(spot,filtered);
-    S.strikes=r.rows;S.flip=r.flip;
+    S.strikes=r.rows;S.flip=r.flip;S.flipLocal=r.flipLocal;
     S.gexOI=r.gexOI;S.gexVol=r.gexVol;
     S.dexOI=r.dexOI;S.dexVol=r.dexVol;
     S.vannaOI=r.vannaOI;S.vannaVol=r.vannaVol;
@@ -458,7 +501,8 @@ async function fetchData(){
       const medGap=gaps.sort((a,b)=>a-b)[Math.floor(gaps.length/2)]||1;
       S.atmHalfWidth=medGap*0.6;
     }
-    if(S.flip)S.regime=S.spot<S.flip?"NEGATIVE":"POSITIVE";
+    // Regime is driven only by a true net-GEX zero cross, never by the nearest-sign-change fallback
+    if(S.flip&&!S.flipLocal)S.regime=S.spot<S.flip?"NEGATIVE":"POSITIVE";
     else S.regime=S.gexOI<0?"NEGATIVE":"POSITIVE";
     S.updated=new Date();
     build0DTESplit(filtered,spot);
@@ -529,7 +573,10 @@ function greekSection(label,color,netOI,netVol,fOI,fVol,posCol,negCol,vPosCol,vN
   const sym=label==="GEX"?"γ":label==="DEX"?"Δ":label==="VANNA"?"ν":"χ";
   const sort=S.volSort[label]||"strike";
   const netColor=netOI>=0?posCol:negCol;
-  const biasTxt=netOI>=0?(label==="GEX"?"Positive γ":"Bullish"):(label==="GEX"?"Negative γ":"Bearish");
+  const biasTxt=label==="GEX"?(netOI>=0?"Positive γ":"Negative γ")
+    :label==="VANNA"?`$ per +1 IV pt · IV↑ dealers ${netOI>=0?"SELL":"BUY"} / IV↓ ${netOI>=0?"BUY":"SELL"}`
+    :label==="CHARM"?`$ per hour · dealers ${netOI>=0?"SELL":"BUY"} as time passes`
+    :(netOI>=0?"Bullish":"Bearish");
 
   // OI chart — always by strike descending
   const oiRows=[...rows].reverse().map(s=>{
@@ -764,16 +811,16 @@ function render(){
   <!-- Ticker selector bar -->
   <div class="ticker-bar">
     <span class="ticker-label">TICKER</span>
-    ${["QQQ","SPY","IWM"].map(t=>`<button class="ticker-preset ${S.ticker===t?"on":""}" onclick="setTicker('${t}')">${t}</button>`).join("")}
+    ${["QQQ","SPY","IWM","DIA"].map(t=>`<button class="ticker-preset ${S.ticker===t?"on":""}" onclick="setTicker('${t}')">${t}</button>`).join("")}
     <div class="ticker-sep"></div>
     <input class="ticker-input" id="ticker-custom" type="text" maxlength="6" placeholder="NVDA…"
-      value="${!["QQQ","SPY","IWM"].includes(S.ticker)?S.ticker:""}"
+      value="${!["QQQ","SPY","IWM","DIA"].includes(S.ticker)?S.ticker:""}"
       onfocus="S.inputFocused=true"
       onblur="S.inputFocused=false"
       onkeydown="if(event.key==='Enter'){S.inputFocused=false;setTicker(this.value);}"
       title="Enter any equity ticker (e.g. NVDA, MSFT, AAPL)"/>
     <button class="ticker-go" onclick="S.inputFocused=false;setTicker(document.getElementById('ticker-custom').value)">GO</button>
-    ${!["QQQ","SPY","IWM"].includes(S.ticker)?`<span style="font-size:8px;color:#333;margin-left:4px">${S.ticker} → no futures conversion</span>`:""}
+    ${!["QQQ","SPY","IWM","DIA"].includes(S.ticker)?`<span style="font-size:8px;color:#333;margin-left:4px">${S.ticker} → no futures conversion</span>`:""}
   </div>
 
   ${!mkt.open?`<div class="bnr bnr-closed">
@@ -788,9 +835,9 @@ function render(){
       <div class="rsub">${neg?"Dealers short γ — trending conditions, amplified volatility":"Dealers long γ — mean-reverting, range-bound conditions"}</div>
     </div>
     ${flip?`<div class="rflip">
-      <div class="fl">γ FLIP LEVEL</div>
+      <div class="fl">${S.flipLocal?"γ FLIP · NEAREST SIGN CHANGE":"γ FLIP LEVEL"}</div>
       <div class="fv">$${flip.toFixed(2)}</div>
-      <div class="fn">NQ ~${nq(flip)}</div>
+      <div class="fn">${S.futuresLabel?`${S.futuresLabel} ~${nq(flip)}`:""}</div>
       <div class="fd" style="color:${spot<flip?"var(--red)":"var(--green)"}">${spot<flip?`↑ +${(flip-spot).toFixed(2)} above`:`↓ -${(spot-flip).toFixed(2)} below`}</div>
     </div>`:""}
   </div>`:""}
@@ -803,10 +850,10 @@ function render(){
     ${wallCard("cvwall","CALL VOL WALL · Intraday Resist.",callVolWall,"callVol","var(--orange)")}
     ${wallCard("pvwall","PUT VOL WALL · Intraday Support",putVolWall,"putVol","var(--teal)")}
     ${flip?`<div class="wcard gflip">
-      <div class="wl">γ FLIP LEVEL · Regime Boundary</div>
+      <div class="wl">${S.flipLocal?"γ FLIP · Nearest Sign Change":"γ FLIP LEVEL · Regime Boundary"}</div>
       <div class="ws" style="color:var(--purple)">$${flip.toFixed(2)}</div>
-      <div class="wn">NQ ~${nq(flip)}</div>
-      <div class="wv">${neg?"Below flip → neg γ active":"Above flip → pos γ active"}</div>
+      <div class="wn">${S.futuresLabel?`${S.futuresLabel} ~${nq(flip)}`:""}</div>
+      <div class="wv">${S.flipLocal?"No net-GEX zero cross — nearest strike where γ changes sign":(neg?"Below flip → neg γ active":"Above flip → pos γ active")}</div>
     </div>`:""}
     <div class="wcard dexb">
       <div class="wl">NET DEX BIAS</div>
@@ -818,7 +865,7 @@ function render(){
       <div class="wl">NET CHARM · χ</div>
       <div class="ws" style="color:${charmOI>=0?"var(--charm)":"#7700cc"}">${charmOI>=0?"+":""}${fmt(charmOI)}</div>
       <div class="wn">Vol: ${fmt(charmVol)}</div>
-      <div class="wv">${charmOI>=0?"Bullish time-decay flow":"Bearish time-decay flow"} into close</div>
+      <div class="wv">$/hour · dealers ${charmOI>=0?"SELL":"BUY"} as time passes</div>
     </div>
   </div>`:""}
 
@@ -903,8 +950,8 @@ function render(){
       <div class="lrow"><span style="color:var(--purple)">Flip</span> → net GEX = 0 → regime boundary. Below flip = negative gamma for NQ.</div>
       <div class="lrow"><span style="color:var(--blue)">+DEX</span> → dealers net long delta → buying pressure to hedge</div>
       <div class="lrow"><span style="color:var(--pink)">-DEX</span> → dealers net short delta → selling pressure to hedge</div>
-      <div class="lrow"><span style="color:var(--vanna)">Vanna</span> → vol-driven delta flows → amplifies moves when VIX spikes or compresses</div>
-      <div class="lrow"><span style="color:var(--charm)">Charm</span> → time-decay delta flows → directional hedging pressure into close / expiry</div>
+      <div class="lrow"><span style="color:var(--vanna)">Vanna</span> → + : IV rising = dealers sell, IV falling = dealers buy. − : the reverse. Black-Scholes, $ delta per 1 IV point.</div>
+      <div class="lrow"><span style="color:var(--charm)">Charm</span> → + : dealers sell as time passes. − : dealers buy. Black-Scholes, $ delta per hour.</div>
       <div class="lrow"><span style="color:var(--red)">C·OI</span> → call OI wall → overhead structural resistance</div>
       <div class="lrow"><span style="color:var(--green)">P·OI</span> → put OI wall → downside structural support</div>
       <div class="lrow">Diverging bars extend left (negative) or right (positive) from center zero line. Thin overlay = volume-weighted intraday flow.</div>
@@ -969,7 +1016,7 @@ function setTicker(sym){
   S.mult=meta.multApprox;
   S.nqSpot=null;
   // Reset strikes and timeline for new ticker
-  S.strikes=[];S.flip=null;S.regime=null;
+  S.strikes=[];S.flip=null;S.flipLocal=false;S.regime=null;
   S.gexOI=0;S.gexVol=0;S.dexOI=0;S.dexVol=0;
   S.vannaOI=0;S.vannaVol=0;S.charmOI=0;S.charmVol=0;
   S.timeline=[];S.selExp="all";S.exps=[];
