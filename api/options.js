@@ -36,6 +36,7 @@ const TICKER_META = {
   QQQ: { futuresSymbols: ["/NQ", "NQ", "NQM25", "NQU25", "NQZ25"], multApprox: 40.5, futuresLabel: "NQ/MNQ" },
   SPY: { futuresSymbols: ["/ES", "ES", "ESM25", "ESU25", "ESZ25"], multApprox: 10.0, futuresLabel: "ES/MES" },
   IWM: { futuresSymbols: ["/RTY", "RTY", "RTYM25", "RTYU25", "RTYZ25"], multApprox: 10.0, futuresLabel: "RTY/M2K" },
+  DIA: { futuresSymbols: [], multApprox: 100.97, futuresLabel: "YM/MYM" }, // no futures quote lookup; page uses its own ratio
 };
 
 // For equity tickers (NVDA, MSFT, etc.) — no futures conversion, mult = 1
