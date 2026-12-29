@@ -20,10 +20,33 @@ function setCache(key, data) {
   _cache[key] = { data, ts: Date.now() };
 }
 
+// ── Back-off ──────────────────────────────────────────────────────────────
+// When Tradier refuses a call (bad token, rate limit) or is down, stop calling it for a while
+// instead of retrying on every request. This protects the token from everything that uses this
+// endpoint: the page, GEX Zones and Vanna Clock. Doubles each time, max 5 min, clears on success.
+const _fail = { n: 0, until: 0, msg: "" };
+function trip(status, msg) {
+  const now = Date.now();
+  if (now < _fail.until) return;               // several calls failing together count once
+  const base = status >= 500 ? 5 : 60;         // outage: 5s, 10s, 20s...   refused: 60s, 120s, 240s...
+  const sec = Math.min(300, base * 2 ** Math.min(_fail.n, 6));
+  _fail.n++;
+  _fail.until = now + sec * 1000;
+  _fail.msg = msg;
+}
+// Tradier returns { fault: { faultstring } }; show that sentence rather than raw JSON
+function reason(text) {
+  try { return JSON.parse(text)?.fault?.faultstring || text.slice(0, 200); } catch (_) { return text.slice(0, 200); }
+}
+
 async function fetchJSON(url) {
   const res = await fetch(url, { headers: HEADERS });
   const text = await res.text();
-  if (!res.ok) throw new Error(`Tradier ${res.status}: ${text.slice(0, 300)}`);
+  if (!res.ok) {
+    const msg = `Tradier ${res.status}: ${reason(text)}`;
+    if ([401, 403, 429].includes(res.status) || res.status >= 500) trip(res.status, msg);
+    throw new Error(msg);
+  }
   try { return JSON.parse(text); }
   catch (e) { throw new Error(`Bad JSON: ${text.slice(0, 200)}`); }
 }
@@ -62,6 +85,7 @@ export default async function handler(req, res) {
       return res.status(200).json(cached);
     }
     res.setHeader("X-Cache", "MISS");
+    if (Date.now() < _fail.until) throw new Error(_fail.msg);   // still backing off: no Tradier call
 
     const meta = getTickerMeta(symbol);
 
@@ -90,6 +114,8 @@ export default async function handler(req, res) {
         .catch(err => ({ exp: e, options: [], error: err.message }))
     );
     const chains = await Promise.all(chainPromises);
+    // An expiration was refused: report it rather than return walls built from a partial chain
+    if (Date.now() < _fail.until) throw new Error(_fail.msg);
 
     // Flatten contracts with 0DTE flag
     const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
@@ -190,10 +216,12 @@ export default async function handler(req, res) {
       }
     };
 
+    if (Date.now() >= _fail.until) _fail.n = 0;
     setCache(cacheKey, responseData);
     res.status(200).json(responseData);
 
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    const wait = Math.ceil((_fail.until - Date.now()) / 1000);
+    res.status(500).json({ error: e.message, ...(wait > 0 ? { retryAfter: wait } : {}) });
   }
 }
