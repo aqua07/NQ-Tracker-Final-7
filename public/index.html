@@ -313,6 +313,8 @@ function fmt(n,d=2){
   if(a>=1e3)return(n/1e3).toFixed(1)+"K";
   return n.toFixed(d);
 }
+// Whole strikes as 503, fractional ones as 502.5 / 502.78 (never rounded into a neighbour)
+function fmtStrike(k){return Number.isInteger(k)?String(k):String(+k.toFixed(2));}
 function nq(q){return q?Math.round(q*S.mult):"—";}
 
 function mktStatus(){
@@ -458,18 +460,29 @@ function process(spot,contracts){
   };
 }
 
+// Error back-off: wait 6s, 12s, 24s ... up to 5 min between automatic retries (longer if the
+// server asks for it). REFRESH NOW and switching ticker still try straight away.
+let _errCount=0,_nextTry=0;
+function backOff(serverSec){
+  _errCount++;
+  const sec=Math.min(300,Math.max(3*2**Math.min(_errCount,7),serverSec||0));
+  _nextTry=Date.now()+sec*1000;
+  return sec;
+}
+function autoFetch(){if(!S.inputFocused&&!S.loading&&Date.now()>=_nextTry)fetchData();}
+
 async function fetchData(){
   S.mkt=mktStatus();
   if(!S.mkt.open){render();return;}
   S.loading=true;S.error=null;render();
+  let retrySec=0;
   try{
     const params=new URLSearchParams({symbol:S.ticker});
     if(S.selExp!=="all")params.set("exp",S.selExp);
     const url=`${BASE}?${params}`;
     const res=await fetch(url);
-    if(!res.ok)throw new Error(`API error ${res.status}`);
-    const data=await res.json();
-    if(data.error)throw new Error(data.error);
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok||data.error){retrySec=data.retryAfter||0;throw new Error(data.error||`API error ${res.status}`);}
     const{spot,futuresPrice,contracts}=data;
     if(!spot)throw new Error("No spot price returned");
     S.spot=spot;
@@ -507,7 +520,13 @@ async function fetchData(){
     S.updated=new Date();
     build0DTESplit(filtered,spot);
     saveSnapshot();
-  }catch(e){S.error=e.message;}
+    _errCount=0;_nextTry=0;
+  }catch(e){
+    const sec=backOff(retrySec);
+    const at=new Date(_nextTry).toLocaleTimeString([],{hour:"numeric",minute:"2-digit",second:"2-digit"});
+    const msg=String(e.message).slice(0,200).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+    S.error=`${msg} · next automatic try ${at} (${sec}s)${S.strikes.length?" · numbers shown are from the last good update":""}`;
+  }
   S.loading=false;
   render();
   if(S.volFlash && !S.error){
@@ -584,7 +603,7 @@ function greekSection(label,color,netOI,netVol,fOI,fVol,posCol,negCol,vPosCol,vN
     const zone=zoneClass(val,maxA);
     const isAtm=S.spot&&Math.abs(s.strike-S.spot)<(S.atmHalfWidth||0.6);
     return`<div class="srow ${zone}" style="${rowBorder(s)}" data-atm="${isAtm?1:0}">
-      <div class="slbl">${getTags(s)}$${s.strike.toFixed(0)}</div>
+      <div class="slbl">${getTags(s)}$${fmtStrike(s.strike)}</div>
       ${divBar(val,vVal,maxA,maxV,posCol,negCol,vPosCol,vNegCol)}
     </div>`;
   }).join("");
@@ -607,7 +626,7 @@ function greekSection(label,color,netOI,netVol,fOI,fVol,posCol,negCol,vPosCol,vN
     const callBar=`<div style="width:${callW}%;height:10px;background:${vPosCol};flex-shrink:0"></div>`;
     const putBar=`<div style="width:${putW}%;height:10px;background:${vNegCol};flex-shrink:0"></div>`;
     return`<div class="vrow${isAtm?" vrow-atm":""}" data-atm="${isAtm?1:0}">
-      <div class="slbl">${getTags(s)}$${s.strike.toFixed(0)}</div>
+      <div class="slbl">${getTags(s)}$${fmtStrike(s.strike)}</div>
       <div class="vdbw" style="flex:1;display:flex;align-items:center;">
         <div class="vdzero"></div>
         <div style="width:50%;display:flex;justify-content:flex-end;overflow:hidden;">${putBar}</div>
@@ -707,7 +726,7 @@ function eodPanel(eod){
     if(isPwall)tags+=`<span class="tag t-pw">P·OI</span>`;
 
     return`<tr style="background:${bg};border-left:2px solid ${isFlip?"rgba(136,136,255,0.5)":isATM?"rgba(255,220,0,0.4)":isCwall?"rgba(255,61,61,0.4)":isPwall?"rgba(0,221,119,0.4)":"transparent"}">
-      <td style="padding:3px 8px;font-size:10px;text-align:right;white-space:nowrap">${tags}$${s.strike.toFixed(0)}</td>
+      <td style="padding:3px 8px;font-size:10px;text-align:right;white-space:nowrap">${tags}$${fmtStrike(s.strike)}</td>
       <td style="padding:3px 8px;font-size:10px;color:#888;text-align:right">${nqVal.toLocaleString()}</td>
       <td style="padding:3px 8px;font-size:10px;color:${gexColor};text-align:right">${pos?"+":""}${fmt(s.netGex)}</td>
       <td style="padding:3px 8px;font-size:10px;color:var(--blue);text-align:right">${fmt(s.netDex)}</td>
@@ -780,7 +799,7 @@ function render(){
     const futEq=S.futuresLabel?`<div class="wn">${S.futuresLabel} ~${nq(s.strike)}</div>`:"";
     return`<div class="wcard ${cls}">
       <div class="wl">${lbl}</div>
-      <div class="ws" style="color:${color}">$${s.strike.toFixed(0)}</div>
+      <div class="ws" style="color:${color}">$${fmtStrike(s.strike)}</div>
       ${futEq}
       <div class="wv">${fmt(s[field]||0,0)} contracts</div>
     </div>`;
@@ -1158,7 +1177,7 @@ function dteSectionHTML(){
       const vc=pos?"var(--green)":"var(--red)";
       const pcrColor=parseFloat(pcr)>1.5?"var(--green)":parseFloat(pcr)<0.7?"var(--red)":"#555";
       return`<div class="dte-row">
-        <div class="dte-strike" style="color:${S.spot&&Math.abs(s.strike-S.spot)<0.5?"var(--yellow)":"var(--dim)"}">$${s.strike.toFixed(0)}</div>
+        <div class="dte-strike" style="color:${S.spot&&Math.abs(s.strike-S.spot)<0.5?"var(--yellow)":"var(--dim)"}">$${fmtStrike(s.strike)}</div>
         <div class="dte-bar-wrap"><div class="dte-bar" style="width:${bw}%;background:${bg}"></div></div>
         <div class="dte-val" style="color:${vc}">${pos?"+":""}${fmt(s.netGex)}</div>
         <div class="dte-pcr" style="color:${pcrColor}">PCR ${pcr}</div>
@@ -1225,7 +1244,7 @@ loadMult(S.ticker);
 fetchEOD();
 loadSession();
 fetchData();
-setInterval(()=>{if(!S.inputFocused)fetchData();},3000);
+setInterval(autoFetch,3000);
 setInterval(fetchEOD,300000);
 setInterval(()=>{S.mkt=mktStatus();if(!S.inputFocused)render();},30000);
 </script>
